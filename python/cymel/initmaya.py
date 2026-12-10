@@ -552,6 +552,10 @@ def _initMayaStandalone():
     # 初期化と同時に sys.path に在る userSetup.py が先頭から順に _execfile される。
     # 呼び出されないバージョンもあったような記憶があるが現在は見当たらない。
     print('# Initializing Maya...')
+    if _IS_WINDOWS:
+        from maya.OpenMaya import MAYA_API_VERSION
+        if MAYA_API_VERSION >= 20270000:
+            _startAdpClientService()
     import maya.standalone as _maya_standalone
     _maya_standalone.initialize(name='cymel')
 
@@ -582,6 +586,71 @@ def _initMayaStandalone():
     #    _call_userSetup_pys()
 
     print('# OK, done.')
+
+
+def _startAdpClientService(timeout=5.):
+    u"""
+    Autodesk の ADPClientService が動いていなければ、Qt の環境変数を除いた環境で先に起動する。
+
+    Windows の Maya 2027 以降の ``maya.standalone.initialize`` は、ADPClientService が動いていなければ
+    初期化の途中で起動する。ほぼ同じ瞬間に Maya は自プロセスの ``QT_QPA_PLATFORM`` を一時的に
+    ``minimal:enable_fonts:fontconfig`` に書き換えるので（事前に設定した値も上書きされる）、
+    その間に起動された ADPClientService はこの値を継承し、それが起動する AdpSDKUtil・AdskIdentityManager・AdSSO
+    にも引き継がれる。AdSSO（Qt 5 で windows プラグインしか持たない）は起動に失敗し続け、
+    エラーダイアログが繰り返し現れる。Autodesk Access の常駐では継承そのものは防げない。
+
+    動いている ADPClientService があれば Maya はそれを使うので、先に起動しておけば継承が起きない。
+    起動の完了は、ADPClientService が ``CS.json`` に書く自分の PID と状態で待つ。
+    起動できなくても初期化は続ける。Maya 2027 以降（Python 3）でのみ呼ぶ。
+
+    :param `float` timeout: 起動の完了を待つ最大秒数。
+    """
+    import json
+    import subprocess
+    import time
+
+    _ADP_CLIENT_SERVICE = 'ADPClientService.exe'
+
+    common = os.environ.get('CommonProgramW6432') or os.environ.get('CommonProgramFiles')
+    local = os.environ.get('LOCALAPPDATA')
+    if not (common and local):
+        return
+    exe = _os_path_join(common, 'Autodesk', 'AdpDesktopSDK', 'bin', _ADP_CLIENT_SERVICE)
+    if not _os_path_isfile(exe):
+        return
+
+    noWindow = 0x08000000  # CREATE_NO_WINDOW
+    try:
+        out = subprocess.check_output(
+            ['tasklist', '/FI', 'IMAGENAME eq ' + _ADP_CLIENT_SERVICE, '/FO', 'CSV', '/NH'],
+            stderr=subprocess.STDOUT, creationflags=noWindow)
+    except Exception:
+        return
+    if _ADP_CLIENT_SERVICE.lower().encode('ascii') in out.lower():
+        return
+
+    adpDir = _os_path_join(local, 'Autodesk', 'ADPSDK')
+    env = dict([(k, v) for k, v in os.environ.items() if not k.upper().startswith('QT_')])
+    try:
+        proc = subprocess.Popen(
+            [exe, '-f', _os_path_join(adpDir, 'JSON')], env=env, close_fds=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=noWindow)
+    except Exception:
+        return
+
+    status = _os_path_join(adpDir, 'CS.json')
+    end = time.time() + timeout
+    while time.time() < end and proc.poll() is None:
+        try:
+            with open(status) as f:
+                data = json.load(f)
+            if data.get('pid') == proc.pid and data.get('status') == 1:
+                print('# Started ' + _ADP_CLIENT_SERVICE)
+                return
+        except Exception:
+            pass
+        time.sleep(.05)
 
 
 def _is2021orLater():
